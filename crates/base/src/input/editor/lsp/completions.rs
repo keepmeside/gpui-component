@@ -1,6 +1,6 @@
 use crate::input::EditorMode;
 use anyhow::Result;
-use gpui::{App, Context, EntityInputHandler, Pixels, Task, Window, px};
+use gpui::{App, Context, EntityInputHandler, Hsla, Pixels, Task, Window, px};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionResponse, InlineCompletionContext,
     InlineCompletionItem, InlineCompletionResponse, InlineCompletionTriggerKind,
@@ -120,6 +120,7 @@ fn chars_eq_ignore_case(left: char, right: char) -> bool {
 /// use gpui_base::input::CompletionMenuOptions;
 /// let options = CompletionMenuOptions {
 ///     max_width: gpui::px(480.),
+///     ..Default::default()
 /// };
 /// let _copied = options;
 /// let _again = options;
@@ -132,14 +133,34 @@ pub struct CompletionMenuOptions {
     /// truncate longer labels. Widen this when hosting an editor that
     /// surfaces long completion labels.
     pub max_width: Pixels,
+    /// Paints this editor's completion popover (the list and its
+    /// documentation panel) with its own fill and edge instead of the
+    /// theme's popover surface.
+    ///
+    /// Called each time the menu draws, so the colours can follow the
+    /// window's look. `None`, the default, keeps the surface every other
+    /// popover shares.
+    pub surface: Option<fn(&Window, &App) -> CompletionMenuSurface>,
 }
 
 impl Default for CompletionMenuOptions {
     fn default() -> Self {
         Self {
             max_width: px(320.),
+            surface: None,
         }
     }
+}
+
+/// The fill and edge of a completion popover, see
+/// [`CompletionMenuOptions::surface`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompletionMenuSurface {
+    /// The popover's background.
+    pub background: Hsla,
+    /// The hairline around the popover, drawn where the theme draws its
+    /// popover ring.
+    pub border: Hsla,
 }
 
 /// A trait for providing code completions based on the current input state and context.

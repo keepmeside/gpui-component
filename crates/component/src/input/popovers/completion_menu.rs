@@ -57,6 +57,7 @@ use crate::{
     label::Label,
     list::{List, ListDelegate, ListEvent, ListState},
     menu::MenuItemElement,
+    styled::popover_shadow,
 };
 
 struct ContextMenuDelegate {
@@ -426,7 +427,8 @@ impl Render for CompletionMenu {
         };
         // The anchor is resolved in the popup's deferred prepaint from the
         // input's current-frame geometry; the content below is built there.
-        let configured_max = editor.read(cx).lsp().completion_menu.max_width;
+        let options = editor.read(cx).lsp().completion_menu;
+        let configured_max = options.max_width;
         let list = self.list.clone();
         let menu = cx.weak_entity();
 
@@ -438,6 +440,17 @@ impl Render for CompletionMenu {
                 let vertical_layout =
                     anchor.x + configured_max + POPOVER_GAP + configured_max + POPOVER_GAP
                         > window.bounds().size.width;
+
+                let surface = options.surface.map(|surface| surface(window, cx));
+                // The editor's own surface, when it has one, replaces the shared popover fill and
+                // takes the ring's place for its edge.
+                let paint_surface = move |popover: gpui::Stateful<gpui::Div>| {
+                    popover.when_some(surface, |popover, surface| {
+                        popover
+                            .bg(surface.background)
+                            .shadow(popover_shadow(surface.border, 1.))
+                    })
+                };
 
                 let selected_documentation = list
                     .read(cx)
@@ -452,8 +465,7 @@ impl Render for CompletionMenu {
                     .items_start()
                     .when(vertical_layout, |this| this.flex_col())
                     .child(
-                        editor_popover("completion-menu", cx)
-                            .popover_style(cx)
+                        paint_surface(editor_popover("completion-menu", cx).popover_style(cx))
                             .text_sm()
                             // Each virtual row includes the menu's inter-item gap.
                             .pb_0p5()
@@ -473,12 +485,13 @@ impl Render for CompletionMenu {
 
                         this.child(
                             div().child(
-                                editor_popover("completion-menu", cx)
-                                    .popover_style(cx)
-                                    .text_sm()
-                                    .w(configured_max)
-                                    .px_2()
-                                    .child(render_markdown("doc", doc, window, cx)),
+                                paint_surface(
+                                    editor_popover("completion-menu", cx).popover_style(cx),
+                                )
+                                .text_sm()
+                                .w(configured_max)
+                                .px_2()
+                                .child(render_markdown("doc", doc, window, cx)),
                             ),
                         )
                     })
