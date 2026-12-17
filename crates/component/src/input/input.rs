@@ -131,10 +131,13 @@ fn inline_replacement_tooltip_handler() -> gpui_base::input::InlineReplacementTo
         };
         overlay.update(cx, |overlay, cx| match (shown, previous) {
             (Some((text, bounds)), _) => {
+                // The host's view is built once per open, as GPUI's `.tooltip()` does; the overlay
+                // renders its content again on every frame it is notified.
+                let rich = view.as_ref().and_then(|view| view(&text, window, cx));
                 overlay.show_for_bounds(
                     bounds,
                     move |window, cx| {
-                        if let Some(rich) = view.as_ref().and_then(|view| view(&text, window, cx)) {
+                        if let Some(rich) = rich.clone() {
                             return rich;
                         }
                         crate::tooltip::Tooltip::new(text.clone())
