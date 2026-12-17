@@ -2780,15 +2780,19 @@ impl<M: InputModeKind> TextElement<M> {
             let pill = &pills[ix];
             Some((pill.tooltip.clone()?, pill.bounds))
         });
-        let (previous, handler) = self.state.update(cx, |state, _| {
+        let (previous, handler, view) = self.state.update(cx, |state, _| {
             if state.inline_replacement_tooltip == shown {
-                return (None, None);
+                return (None, None, None);
             }
             let previous = std::mem::replace(&mut state.inline_replacement_tooltip, shown.clone());
-            (previous, state.inline_replacement_tooltip_handler.clone())
+            (
+                previous,
+                state.inline_replacement_tooltip_handler.clone(),
+                state.inline_replacement_tooltip_view.clone(),
+            )
         });
         if let Some(handler) = handler {
-            handler(previous, shown, window, cx);
+            handler(previous, shown, view, window, cx);
         }
     }
 

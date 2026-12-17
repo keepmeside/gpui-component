@@ -444,6 +444,9 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) inline_replacement_tooltip: Option<(SharedString, Bounds<Pixels>)>,
     pub(super) inline_replacement_tooltip_handler:
         Option<super::inline_replacement::InlineReplacementTooltipHandler>,
+    /// Stella fork: the host's rich replacement tooltip.
+    pub(super) inline_replacement_tooltip_view:
+        Option<std::rc::Rc<super::inline_replacement::InlineReplacementTooltipViewFn>>,
     /// The styled control's `on_paste` handler, offered a platform paste
     /// (the web's DOM paste event) before its text is inserted.
     pub(super) paste_hook: Option<PasteHook>,
@@ -1034,6 +1037,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             inline_replacement_hits: Vec::new(),
             inline_replacement_tooltip: None,
             inline_replacement_tooltip_handler: None,
+            inline_replacement_tooltip_view: None,
             paste_hook: None,
             pressed_token: None,
             selections: Selections::default(),

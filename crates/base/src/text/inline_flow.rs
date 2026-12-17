@@ -11,9 +11,8 @@ use gpui::{
     GlobalElementId, Hsla, ImageSource, InspectorElementId, InteractiveElement as _, IntoElement,
     LayoutId, LineFragment as WrapLineFragment, MouseButton, ObjectFit, Pixels, Refineable as _,
     ShapedLine, SharedString, Size, StatefulInteractiveElement as _, StyleRefinement, Styled,
-    StyledImage as _,
-    TextRun, TextStyle, WhiteSpace, Window, img, point, prelude::FluentBuilder as _, px, relative,
-    size,
+    StyledImage as _, TextRun, TextStyle, WhiteSpace, Window, img, point,
+    prelude::FluentBuilder as _, px, relative, size,
 };
 
 use crate::text::text_view::{
@@ -618,6 +617,9 @@ impl Element for InlineFlow {
         let link_tooltip = cx
             .try_global::<super::TextViewDefaults>()
             .and_then(|defaults| defaults.link_tooltip.clone());
+        let link_tooltip_for = cx
+            .try_global::<super::inline_link::LinkTooltipFor>()
+            .map(|tooltip| tooltip.0.clone());
         // One flow is one paragraph, which a triple click selects whole.
         let flow_id = Rc::as_ptr(&frame_state) as *const () as usize;
         // Each distinct source text of the paragraph (the runs between its
@@ -915,6 +917,7 @@ impl Element for InlineFlow {
                                     self.link_click_handler.clone(),
                                     self.link_secondary_click.clone(),
                                     link_tooltip.clone(),
+                                    link_tooltip_for.clone(),
                                     self.default_cursor,
                                     hover,
                                     bar_below,

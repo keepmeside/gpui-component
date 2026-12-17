@@ -42,6 +42,7 @@ mod token_presentation;
 pub use inline_replacement::InlineReplacement;
 #[doc(hidden)]
 pub use inline_replacement::InlineReplacementTooltipHandler;
+pub use inline_replacement::InlineReplacementTooltipViewFn;
 pub use inline_tokens::{InlineToken, InlineTokenError, InlineTokenSpan, InputContent};
 pub(crate) use token_presentation::InlineTokenPresentation;
 pub use token_presentation::{

@@ -129,6 +129,51 @@ pub(crate) type LinkPresentationFn = dyn Fn(&str, &str) -> Option<InlineLink> + 
 pub(crate) type LinkTooltipFn =
     dyn Fn(SharedString, &mut Window, &mut App) -> AnyView + Send + Sync;
 
+/// Stella fork: builds a reference chip's own tooltip from its link's href
+/// and title, or `None` to keep the title tooltip.
+pub type LinkTooltipForFn =
+    dyn Fn(&str, SharedString, &mut Window, &mut App) -> Option<AnyView> + Send + Sync;
+
+/// Stella fork: the app's rich tooltip for reference chips, kept apart from
+/// [`TextViewDefaults`](super::TextViewDefaults), which a theme change
+/// rebuilds.
+#[derive(Clone)]
+pub struct LinkTooltipFor(pub(crate) Arc<LinkTooltipForFn>);
+
+impl gpui::Global for LinkTooltipFor {}
+
+impl LinkTooltipFor {
+    /// Shows `tooltip(href, title)` for a reference chip
+    /// ([`TextView::link_presentation`](super::TextView::link_presentation))
+    /// whose link it recognises, instead of the title tooltip; a chip it
+    /// answers `None` for keeps the title tooltip. The builder runs each time
+    /// the tooltip opens, which is when the app learns the chip was hovered.
+    pub fn set<F>(cx: &mut App, tooltip: F)
+    where
+        F: Fn(&str, SharedString, &mut Window, &mut App) -> Option<AnyView> + Send + Sync + 'static,
+    {
+        cx.set_global(Self(Arc::new(tooltip)));
+    }
+}
+
+/// The tooltip a reference chip shows: the rich one when installed and it
+/// answers for `href`, else the title tooltip when there is a title.
+pub(crate) fn chip_tooltip(
+    href: &str,
+    title: SharedString,
+    rich: Option<&LinkTooltipForFn>,
+    plain: Option<&LinkTooltipFn>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyView> {
+    if let Some(view) = rich.and_then(|rich| rich(href, title.clone(), window, cx)) {
+        return Some(view);
+    }
+    plain
+        .filter(|_| !title.is_empty())
+        .map(|plain| plain(title, window, cx))
+}
+
 /// A reference drawn as a chip in place of its link's text.
 #[derive(Clone)]
 pub(super) struct ReferenceChip {
@@ -270,12 +315,14 @@ pub(super) fn element(
     handler: Option<Arc<LinkClickHandlerFn>>,
     secondary: Option<Arc<LinkSecondaryClickFn>>,
     tooltip: Option<Arc<LinkTooltipFn>>,
+    tooltip_for: Option<Arc<LinkTooltipForFn>>,
     default_cursor: bool,
     hover: Option<Entity<InlineLinkHover>>,
     bar_below: bool,
     cx: &App,
 ) -> AnyElement {
     let url = link.url.clone();
+    let tooltip_url = link.url.clone();
     let aux_url = link.url.clone();
     let secondary_url = link.url.clone();
     let aux_handler = handler.clone();
@@ -318,9 +365,23 @@ pub(super) fn element(
         })
         .when(!default_cursor, |this| this.cursor_pointer())
         .whitespace_nowrap()
-        .when_some(tooltip.filter(|_| !title.is_empty()), |this, tooltip| {
-            this.tooltip(move |window, cx| tooltip(title.clone(), window, cx))
-        })
+        .when(
+            tooltip_for.is_some() || (tooltip.is_some() && !title.is_empty()),
+            |this| {
+                let tooltip = tooltip.clone();
+                this.tooltip(move |window, cx| {
+                    chip_tooltip(
+                        &tooltip_url,
+                        title.clone(),
+                        tooltip_for.as_deref(),
+                        tooltip.as_deref(),
+                        window,
+                        cx,
+                    )
+                    .unwrap_or_else(|| gpui::AppContext::new(cx, |_| gpui::EmptyView).into())
+                })
+            },
+        )
         .when(!reference.icon.is_empty(), |this| {
             if reference.icon_image {
                 this.child(
@@ -501,4 +562,82 @@ fn hover_bar(
             )
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tooltip_tests {
+    use std::sync::Arc;
+
+    use gpui::{
+        AppContext as _, Context, IntoElement, Render, SharedString, TestAppContext, Window, div,
+    };
+
+    use super::{LinkTooltipFn, LinkTooltipForFn, chip_tooltip};
+
+    struct Tip(&'static str);
+
+    impl Render for Tip {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    /// The rich tooltip answers for the links it knows; every other chip, and
+    /// an app that installs none, keeps the title tooltip exactly as before.
+    #[gpui::test]
+    fn the_rich_tooltip_falls_back_to_the_title(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let rich: Arc<LinkTooltipForFn> = Arc::new(|href, _, _, cx| {
+                href.starts_with("https://github.com/")
+                    .then(|| cx.new(|_| Tip("rich")).into())
+            });
+            let plain: Arc<LinkTooltipFn> = Arc::new(|_, _, cx| cx.new(|_| Tip("plain")).into());
+            let shown = |href: &str,
+                         title: &str,
+                         rich: Option<&LinkTooltipForFn>,
+                         plain: Option<&LinkTooltipFn>,
+                         window: &mut Window,
+                         cx: &mut gpui::App| {
+                chip_tooltip(
+                    href,
+                    SharedString::from(title.to_string()),
+                    rich,
+                    plain,
+                    window,
+                    cx,
+                )
+                .map(|view| view.downcast::<Tip>().ok().unwrap().read(cx).0)
+            };
+            let github = "https://github.com/cli/cli/pull/1";
+            assert_eq!(
+                shown(github, "t", Some(&*rich), Some(&*plain), window, cx),
+                Some("rich")
+            );
+            assert_eq!(
+                shown(github, "", Some(&*rich), None, window, cx),
+                Some("rich")
+            );
+            assert_eq!(
+                shown(
+                    "https://example.com",
+                    "t",
+                    Some(&*rich),
+                    Some(&*plain),
+                    window,
+                    cx
+                ),
+                Some("plain")
+            );
+            assert_eq!(
+                shown(github, "t", None, Some(&*plain), window, cx),
+                Some("plain")
+            );
+            assert_eq!(shown(github, "", None, Some(&*plain), window, cx), None);
+            assert_eq!(
+                shown("https://example.com", "", Some(&*rich), None, window, cx),
+                None
+            );
+        });
+    }
 }

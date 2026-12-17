@@ -125,7 +125,7 @@ const INLINE_REPLACEMENT_TOOLTIP_MAX_WIDTH: gpui::Pixels = px(384.);
 /// The engine reports the pill because a replacement is painted text, not an
 /// element that could carry `.tooltip()` itself.
 fn inline_replacement_tooltip_handler() -> gpui_base::input::InlineReplacementTooltipHandler {
-    Rc::new(|previous, shown, window, cx| {
+    Rc::new(|previous, shown, view, window, cx| {
         let Some(overlay) = gpui_base::Root::tooltip_overlay(window, cx) else {
             return;
         };
@@ -134,6 +134,9 @@ fn inline_replacement_tooltip_handler() -> gpui_base::input::InlineReplacementTo
                 overlay.show_for_bounds(
                     bounds,
                     move |window, cx| {
+                        if let Some(rich) = view.as_ref().and_then(|view| view(&text, window, cx)) {
+                            return rich;
+                        }
                         crate::tooltip::Tooltip::new(text.clone())
                             .max_w(INLINE_REPLACEMENT_TOOLTIP_MAX_WIDTH)
                             .build(window, cx)

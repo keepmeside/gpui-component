@@ -105,14 +105,20 @@ impl InlineReplacement {
     }
 }
 
-/// Reports the replacement tooltip to show, `(text, pill bounds)`, and the one
-/// shown before it. Installed by a styled control; not part of the supported
-/// API.
+/// Stella fork: builds a replacement's own tooltip from its tooltip text (the
+/// destination the pill stands for), or `None` to show that text.
+pub type InlineReplacementTooltipViewFn =
+    dyn Fn(&SharedString, &mut gpui::Window, &mut gpui::App) -> Option<gpui::AnyView>;
+
+/// Reports the replacement tooltip to show, `(text, pill bounds)`, the one
+/// shown before it, and the host's rich tooltip builder when it set one.
+/// Installed by a styled control; not part of the supported API.
 #[doc(hidden)]
 pub type InlineReplacementTooltipHandler = std::rc::Rc<
     dyn Fn(
         Option<(SharedString, Bounds<Pixels>)>,
         Option<(SharedString, Bounds<Pixels>)>,
+        Option<std::rc::Rc<InlineReplacementTooltipViewFn>>,
         &mut gpui::Window,
         &mut gpui::App,
     ),
@@ -340,6 +346,18 @@ macro_rules! inline_replacement_api {
                 cx: &mut Context<Self>,
             ) {
                 self.apply_inline_replacements(replacements, cx);
+            }
+
+            /// Stella fork: show `view(tooltip text)` as a replacement's
+            /// tooltip instead of its text, for the replacements it answers
+            /// `Some` for. The builder runs each time a tooltip opens.
+            pub fn set_inline_replacement_tooltip_view(
+                &mut self,
+                view: Option<
+                    std::rc::Rc<super::inline_replacement::InlineReplacementTooltipViewFn>,
+                >,
+            ) {
+                self.inline_replacement_tooltip_view = view;
             }
 
             /// The replacements currently drawn, ordered by position.
