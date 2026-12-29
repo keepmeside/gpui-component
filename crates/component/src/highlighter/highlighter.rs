@@ -1428,6 +1428,45 @@ mod tests {
         assert!(highlighter.tree().is_none());
     }
 
+    #[cfg(feature = "tree-sitter-languages")]
+    #[test]
+    fn tsx_colours_imports_strings_and_tags() {
+        let code = "import { A } from \"react\";\nconst x: number = 1;\nconst e = <div title=\"a\"><A.B /></div>;\n";
+        for language in ["tsx", "javascript"] {
+            let code = if language == "tsx" {
+                code.to_string()
+            } else {
+                code.replace(": number", "")
+            };
+            let mut highlighter = SyntaxHighlighter::new(language);
+            assert!(highlighter.update(None, &Rope::from(code.as_str()), None));
+            let colours = highlighter.match_styles(0..code.len());
+            let colour_of = |word: &str| {
+                let start = code.find(word).unwrap();
+                colours
+                    .iter()
+                    .filter(|item| item.range == (start..start + word.len()))
+                    .map(|item| item.name.to_string())
+                    .collect::<Vec<_>>()
+            };
+            for (word, name) in [
+                ("import", "keyword"),
+                ("from", "keyword"),
+                ("\"react\"", "string"),
+                ("div", "tag"),
+                ("title", "attribute"),
+                ("\"a\"", "string"),
+                ("/>", "punctuation.bracket"),
+            ] {
+                assert!(
+                    colour_of(word).iter().any(|found| found.starts_with(name)),
+                    "{language}: {word} is {:?}, not {name}",
+                    colour_of(word)
+                );
+            }
+        }
+    }
+
     /// While a background reparse is pending (sync-parse timeout, or the
     /// large-text `edit_tree` path), `styles()` serves ranges from a stale
     /// tree. Those must still land on char boundaries of the current text,
