@@ -181,10 +181,10 @@ pub struct MacTextKeys(pub bool);
 
 impl gpui::Global for MacTextKeys {}
 
-/// The system's text replacements (macOS System Settings > Keyboard > Text Replacements), which
-/// every multi-line text field that is not a code editor applies when a shortcut is followed by a
-/// space or punctuation, as AppKit text views do. The host reads them from the platform and sets
-/// this global; without it nothing is replaced.
+/// The system's text replacements (macOS System Settings > Keyboard > Text Replacements). A field
+/// that asked for them with [`InputBaseState::text_replacements`] applies them when a shortcut is
+/// followed by a space, a new line or punctuation, as AppKit text views do. The host reads them
+/// from the platform and sets this global; without it nothing is replaced.
 ///
 /// CDXC:SessionChat 2026-12-08 WHY: #1411, `--` and `->` replacements set in macOS applied in every other app but not in the chat box: GPUI's view is a plain `NSTextInputClient`, which AppKit never runs text checking for, so the input applies them itself.
 #[derive(Clone, Default)]
@@ -570,6 +570,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) masked: bool,
     pub(super) clean_on_escape: bool,
     pub(super) submit_on_enter: bool,
+    /// See [`InputBaseState::text_replacements`].
+    text_replacements: bool,
     /// Lay out each line whose first strong character is right-to-left as a
     /// right-to-left paragraph. See [`InputBaseState::auto_text_direction`].
     pub(super) auto_text_direction: bool,
@@ -1110,6 +1112,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             masked: false,
             clean_on_escape: false,
             submit_on_enter: false,
+            text_replacements: false,
             auto_text_direction: false,
             input_action: None,
             autocorrect: None,
@@ -1627,6 +1630,14 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub fn set_submit_on_enter(&mut self, submit: bool, cx: &mut Context<Self>) {
         self.submit_on_enter = submit;
         cx.notify();
+    }
+
+    /// Set true to apply the system's [`TextReplacements`] to what the user types here. Off by
+    /// default, so a field for a command, a path or a name keeps what was typed. A hidden field and
+    /// a code editor never apply them.
+    pub fn text_replacements(mut self, apply: bool) -> Self {
+        self.text_replacements = apply;
+        self
     }
 
     /// Set true to give each line the direction of its first strong character, as a
@@ -2693,7 +2704,11 @@ impl<M: InputModeKind> InputBaseState<M> {
 
                     // Add newline and indent
                     let new_line_text = format!("\n{}", indent);
+                    let replacement = self.text_replacement_target(&new_line_text, cx);
                     self.replace_text_in_range_silent(None, &new_line_text, window, cx);
+                    if let Some((shortcut, phrase)) = replacement {
+                        self.apply_text_replacement(shortcut, &phrase, &new_line_text, window, cx);
+                    }
                     self.pause_blink_cursor(cx);
                 }
             }
@@ -4562,23 +4577,19 @@ impl<M: InputModeKind> InputBaseState<M> {
         ))
     }
 
-    /// Where a system text replacement applies to a keystroke typed at a collapsed caret: the
-    /// shortcut's start and the text that replaces it and `new_text` (see [`TextReplacements`]).
-    fn text_replacement_target(
-        &self,
-        range: &Range<usize>,
-        new_text: &str,
-        at_selection: bool,
-        cx: &App,
-    ) -> Option<(usize, String)> {
-        if !at_selection
-            || !range.is_empty()
+    /// The shortcut before the caret that `typed` completes and the phrase that takes its place
+    /// (see [`TextReplacements`]), asked before `typed` is inserted.
+    fn text_replacement_target(&self, typed: &str, cx: &App) -> Option<(Range<usize>, String)> {
+        if !self.text_replacements
+            || !self.is_editable()
+            || self.masked
+            || self.is_code_editor()
+            || !self.mask_pattern.is_none()
             || self.ime_marked_range.is_some()
             || self.silent_replace_text
             || self.replaying_history
-            || self.masked
-            || self.is_code_editor()
             || !self.selections.is_single()
+            || !self.active_selection().is_empty()
         {
             return None;
         }
@@ -4586,12 +4597,52 @@ impl<M: InputModeKind> InputBaseState<M> {
         if replacements.is_empty() {
             return None;
         }
+        let caret = self.cursor();
         let line_start = self
             .text
-            .line_start_offset(self.text.offset_to_point(range.start).row);
-        let before = self.text.slice(line_start..range.start).to_string();
-        let (shortcut_len, phrase) = replacements.replacement_for(&before, new_text)?;
-        Some((range.start - shortcut_len, format!("{phrase}{new_text}")))
+            .line_start_offset(self.text.offset_to_point(caret).row);
+        let before = self.text.slice(line_start..caret).to_string();
+        let (shortcut_len, phrase) = replacements.replacement_for(&before, typed)?;
+        let shortcut = caret - shortcut_len..caret;
+        // Text inside an inline token is not something the user typed.
+        if self.normalize_token_range(shortcut.clone()) != shortcut {
+            return None;
+        }
+        Some((shortcut, self.normalize_input(phrase).into_owned()))
+    }
+
+    /// Puts `phrase` in the place of `shortcut`, after `typed` was inserted behind it. An edit of
+    /// its own, so one Undo brings back the shortcut together with `typed`.
+    fn apply_text_replacement(
+        &mut self,
+        shortcut: Range<usize>,
+        phrase: &str,
+        typed: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let typed_end = shortcut.end + typed.len();
+        // The field may have refused what was typed.
+        if self.cursor() != typed_end
+            || self.text.slice(shortcut.end..typed_end).to_string() != typed
+        {
+            return;
+        }
+        let before = *self.active_selection();
+        let phrase_end = shortcut.start + phrase.len();
+        let length = self.text.len() - shortcut.len() + phrase.len();
+        let range = self.range_to_utf16(&shortcut);
+        self.undo_manager.set_pending_intent(EditIntent::Atomic);
+        self.replace_text_in_range_silent(Some(range), phrase, window, cx);
+        if self.text.len() != length
+            || self.text.slice(shortcut.start..phrase_end).to_string() != phrase
+        {
+            return;
+        }
+        self.set_cursor_to(phrase_end + typed.len());
+        self.update_preferred_column();
+        self.undo_manager
+            .record_selections(vec![before], vec![*self.active_selection()]);
     }
 
     /// Replace text in range in silent.
@@ -4985,6 +5036,15 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if range_utf16.is_none()
+            && let Some((shortcut, phrase)) = self.text_replacement_target(new_text, cx)
+        {
+            let caret = self.range_to_utf16(&(shortcut.end..shortcut.end));
+            self.replace_text_in_range(Some(caret), new_text, window, cx);
+            self.apply_text_replacement(shortcut, &phrase, new_text, window, cx);
+            return;
+        }
+
         let requested_intent = self.undo_manager.take_pending_intent();
         if !self.is_editable() {
             return;
@@ -5065,21 +5125,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 if let Some(intent) = requested_intent {
                     self.undo_manager.set_pending_intent(intent);
                 }
-                if let Some((shortcut_start, replacement)) =
-                    self.text_replacement_target(&range, new_text, range_utf16.is_none(), cx)
-                {
-                    // The shortcut and the typed space become the phrase and the space in one
-                    // edit, so a single Undo brings the shortcut back.
-                    self.undo_manager.set_pending_intent(EditIntent::Atomic);
-                    let cursor = shortcut_start + replacement.len();
-                    self.replace_text_in_ranges(
-                        &[(shortcut_start..range.end, replacement)],
-                        window,
-                        cx,
-                    );
-                    self.set_cursor_to(cursor);
-                    self.update_preferred_column();
-                } else if let Some((open_len, closer)) = self.auto_close_target(&range, new_text) {
+                if let Some((open_len, closer)) = self.auto_close_target(&range, new_text) {
                     // One edit keeps the pair atomic even at undo coalescing limits.
                     let replacement = format!("{new_text}{closer}");
                     self.replace_text_in_ranges(&[(range.clone(), replacement)], window, cx);
@@ -11122,6 +11168,204 @@ mod tests {
                 assert_eq!(state.selected_range(), boundary..state.text.len());
             });
         });
+    }
+
+    /// A text field of 25 letters that wraps after every 10.
+    fn wrapped_paragraph(
+        cx: &mut TestAppContext,
+    ) -> (VisualTestContext, Entity<InputBaseState<TextareaMode>>) {
+        let view = InputView::build_textarea(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let rows = cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.set_value("aaaaaaaaaabbbbbbbbbbccccc", window, cx);
+                let mut width = px(20.);
+                loop {
+                    state.display_map.on_layout_changed(Some(width), cx);
+                    let rows = state.display_map.line(0).unwrap().wrapped_lines.clone();
+                    if rows[0].end >= 10 {
+                        return rows.iter().cloned().collect::<Vec<_>>();
+                    }
+                    width += px(1.);
+                }
+            })
+        });
+        assert_eq!(rows, [0..10, 10..20, 20..25]);
+        (cx, view.input)
+    }
+
+    #[gpui::test]
+    fn cmd_left_stops_at_the_visible_line(cx: &mut TestAppContext) {
+        let (mut cx, input) = wrapped_paragraph(cx);
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_selection(15, 15);
+                state.home(&MoveHome, window, cx);
+                assert_eq!(state.cursor(), 10);
+                state.home(&MoveHome, window, cx);
+                assert_eq!(state.cursor(), 10, "a second press stays on the line");
+
+                state.set_selection(15, 15);
+                state.end(&MoveEnd, window, cx);
+                assert_eq!(state.cursor(), 20);
+                state.end(&MoveEnd, window, cx);
+                assert_eq!(state.cursor(), 20, "a second press stays on the line");
+
+                state.set_selection(15, 15);
+                state.select_to_start_of_line(&SelectToStartOfLine, window, cx);
+                assert_eq!(state.selected_range(), 10..15);
+                state.set_selection(15, 15);
+                state.select_to_end_of_line(&SelectToEndOfLine, window, cx);
+                assert_eq!(state.selected_range(), 15..20);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn cmd_backspace_deletes_to_the_visible_line(cx: &mut TestAppContext) {
+        let (mut cx, input) = wrapped_paragraph(cx);
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_selection(15, 15);
+                state.delete_to_beginning_of_line(&DeleteToBeginningOfLine, window, cx);
+                assert_eq!(state.value(), "aaaaaaaaaabbbbbccccc");
+                assert_eq!(state.cursor(), 10);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn ctrl_a_goes_to_the_paragraph(cx: &mut TestAppContext) {
+        let (mut cx, input) = wrapped_paragraph(cx);
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_selection(15, 15);
+                state.move_to_start_of_paragraph(&MoveToStartOfParagraph, window, cx);
+                assert_eq!(state.cursor(), 0);
+                state.set_selection(15, 15);
+                state.move_to_end_of_paragraph(&MoveToEndOfParagraph, window, cx);
+                assert_eq!(state.cursor(), 25);
+                state.set_selection(15, 15);
+                state.select_to_start_of_paragraph(&SelectToStartOfParagraph, window, cx);
+                assert_eq!(state.selected_range(), 0..15);
+                state.set_selection(15, 15);
+                state.select_to_end_of_paragraph(&SelectToEndOfParagraph, window, cx);
+                assert_eq!(state.selected_range(), 15..25);
+            });
+        });
+    }
+
+    fn system_replacements(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(TextReplacements::new([
+                ("omw".to_string(), "On my way".to_string()),
+                ("--".to_string(), "—".to_string()),
+            ]))
+        });
+    }
+
+    /// Types `text` one character at a time, a new line with Enter, into an empty field.
+    fn typed<M: InputModeKind>(
+        cx: &mut VisualTestContext,
+        input: &Entity<InputBaseState<M>>,
+        text: &str,
+    ) -> String {
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+                for ch in text.chars() {
+                    if ch == '\n' {
+                        let enter = Enter {
+                            secondary: false,
+                            shift: false,
+                        };
+                        state.enter(&enter, window, cx);
+                    } else {
+                        state.replace_text_in_range(None, &ch.to_string(), window, cx);
+                    }
+                }
+                assert_eq!(state.cursor(), state.text.len());
+                state.value().to_string()
+            })
+        })
+    }
+
+    #[gpui::test]
+    fn a_replacement_needs_the_option_and_a_boundary(cx: &mut TestAppContext) {
+        system_replacements(cx);
+        let on = InputView::build_textarea(cx, |state| state.text_replacements(true));
+        let off = InputView::build_textarea(cx, |state| state);
+        let line = InputView::build(cx, |state| state.text_replacements(true));
+        let hidden = InputView::build(cx, |state| state.text_replacements(true).masked(true));
+        let code = InputView::build_editor(cx, |state| state.text_replacements(true));
+
+        let mut cx1 = VisualTestContext::from_window(on.window_handle.into(), cx);
+        for (keys, text) in [
+            ("omw ", "On my way "),
+            ("omw", "omw"),
+            ("xomw ", "xomw "),
+            ("OMW ", "OMW "),
+            ("(omw ", "(On my way "),
+            ("“omw,", "“On my way,"),
+            ("é omw.", "é On my way."),
+            ("omw\nomw\n", "On my way\nOn my way\n"),
+            ("a -- b", "a — b"),
+            ("omw)", "omw)"),
+        ] {
+            assert_eq!(typed(&mut cx1, &on.input, keys), text, "{keys:?}");
+        }
+        cx1.update(|window, cx| {
+            on.input.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+                state.insert_pasted_text("omw ".into(), window, cx);
+                assert_eq!(state.value(), "omw ", "pasted text stays as it is");
+
+                state.set_value("", window, cx);
+                state.replace_and_mark_text_in_range(None, "omw", None, window, cx);
+                state.replace_text_in_range(None, " ", window, cx);
+                assert_eq!(
+                    state.value(),
+                    " ",
+                    "an input method decides about its own text"
+                );
+            });
+        });
+
+        let mut cx2 = VisualTestContext::from_window(off.window_handle.into(), cx);
+        assert_eq!(typed(&mut cx2, &off.input, "omw \n"), "omw \n");
+        let mut cx3 = VisualTestContext::from_window(line.window_handle.into(), cx);
+        assert_eq!(typed(&mut cx3, &line.input, "(omw "), "(On my way ");
+        let mut cx4 = VisualTestContext::from_window(hidden.window_handle.into(), cx);
+        assert_eq!(typed(&mut cx4, &hidden.input, "omw "), "omw ");
+        let mut cx5 = VisualTestContext::from_window(code.window_handle.into(), cx);
+        assert_eq!(typed(&mut cx5, &code.input, "omw "), "omw ");
+    }
+
+    #[gpui::test]
+    fn one_undo_brings_the_shortcut_back(cx: &mut TestAppContext) {
+        fn check<M: InputModeKind>(view: InputView<M>, cx: &mut TestAppContext) {
+            let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+            assert_eq!(typed(&mut cx, &view.input, "so omw "), "so On my way ");
+            cx.update(|window, cx| {
+                view.input.update(cx, |state, cx| {
+                    state.undo(&Undo, window, cx);
+                    assert_eq!(state.value(), "so omw ");
+                    assert_eq!(state.cursor(), 7);
+                    state.redo(&Redo, window, cx);
+                    assert_eq!(state.value(), "so On my way ");
+                    assert_eq!(state.cursor(), 13);
+                    state.undo(&Undo, window, cx);
+                    state.replace_text_in_range(None, "x", window, cx);
+                    state.replace_text_in_range(None, " ", window, cx);
+                    assert_eq!(state.value(), "so omw x ", "it is not replaced again");
+                });
+            });
+        }
+        system_replacements(cx);
+        let textarea = InputView::build_textarea(cx, |state| state.text_replacements(true));
+        check(textarea, cx);
+        let line = InputView::build(cx, |state| state.text_replacements(true));
+        check(line, cx);
     }
 
     #[gpui::test]
