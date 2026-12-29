@@ -4,7 +4,8 @@ mod input;
 mod token;
 pub use gpui_base::input::{
     ActivateToken, InlineReplacement, InlineToken, InlineTokenClickEvent, InlineTokenContext,
-    InlineTokenError, InlineTokenHoverEvent, InlineTokenSpan, InputContent,
+    InlineTokenError, InlineTokenHoverEvent, InlineTokenSpan, InputContent, MoveToEndOfParagraph,
+    MoveToStartOfParagraph, SelectToEndOfParagraph, SelectToStartOfParagraph, TextReplacements,
 };
 pub use token::InputToken;
 pub mod language_config;
