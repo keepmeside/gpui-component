@@ -594,11 +594,46 @@ pub trait ManagedTooltipExt: StatefulInteractiveElement + crate::ElementExt + Si
         self.managed_tooltip_with_configuration(placement, Some(show_delay), None, build_tooltip)
     }
 
+    /// Ghostex: a managed tooltip whose trigger does nothing when pressed (an info icon), so a
+    /// press leaves the tooltip showing instead of dismissing it.
+    fn managed_tooltip_staying_on_press(
+        self,
+        placement: ManagedTooltipPlacement,
+        discrete_show_delay: Option<Duration>,
+        show_delay: Option<Duration>,
+        build_tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
+    ) -> Self {
+        self.managed_tooltip_with_options(
+            placement,
+            discrete_show_delay,
+            show_delay,
+            true,
+            build_tooltip,
+        )
+    }
+
     fn managed_tooltip_with_configuration(
         self,
         placement: ManagedTooltipPlacement,
         discrete_show_delay: Option<Duration>,
         show_delay: Option<Duration>,
+        build_tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
+    ) -> Self {
+        self.managed_tooltip_with_options(
+            placement,
+            discrete_show_delay,
+            show_delay,
+            false,
+            build_tooltip,
+        )
+    }
+
+    fn managed_tooltip_with_options(
+        self,
+        placement: ManagedTooltipPlacement,
+        discrete_show_delay: Option<Duration>,
+        show_delay: Option<Duration>,
+        stays_on_press: bool,
         build_tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
     ) -> Self {
         let build_tooltip = Rc::new(build_tooltip);
@@ -607,7 +642,8 @@ pub trait ManagedTooltipExt: StatefulInteractiveElement + crate::ElementExt + Si
         let request = move |bounds: Bounds<Pixels>| {
             let build = build_tooltip.clone();
             let request = BaseTooltipRequest::new(bounds, move |window, cx| build(window, cx))
-                .managed_placement(placement);
+                .managed_placement(placement)
+                .with_stays_on_press(stays_on_press);
             let request = match show_delay {
                 Some(delay) => request.with_show_delay(delay),
                 None => request,
@@ -641,6 +677,9 @@ pub trait ManagedTooltipExt: StatefulInteractiveElement + crate::ElementExt + Si
             }
         })
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            if stays_on_press {
+                return;
+            }
             if let Some(overlay) = Root::tooltip_overlay(window, cx) {
                 let trigger = request(trigger_bounds_cell.get());
                 overlay.update(cx, |overlay, cx| overlay.press(trigger, cx));
@@ -880,6 +919,86 @@ mod tests {
         cx.simulate_mouse_move(at, None, Default::default());
         wait(&mut cx);
         assert_tooltip_painted(&mut cx, 0, true);
+    }
+
+    /// One info icon at 10..110 x 10..40 beside a plain trigger at 110..210.
+    struct InfoIcon;
+
+    impl Render for InfoIcon {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let trigger = |index: usize| {
+                div()
+                    .id(("trigger", index))
+                    .absolute()
+                    .left(px(10. + index as f32 * 100.))
+                    .top(px(10.))
+                    .w(px(100.))
+                    .h(px(30.))
+            };
+            let tip = |index: usize| {
+                move |_: &mut Window, cx: &mut gpui::App| -> gpui::AnyView {
+                    cx.new(|_| super::Tooltip::new("tip").bg(gpui::rgb(TOOLTIP_COLORS[index])))
+                        .into()
+                }
+            };
+            div()
+                .size_full()
+                .child(trigger(0).managed_tooltip_staying_on_press(
+                    super::ManagedTooltipPlacement::Auto,
+                    None,
+                    None,
+                    tip(0),
+                ))
+                .child(trigger(1).managed_tooltip(tip(1)))
+        }
+    }
+
+    #[gpui::test]
+    fn a_press_on_an_info_icon_leaves_its_tooltip(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let probe = cx.new(|_| InfoIcon);
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| Root::new(probe.clone(), window, cx))
+            })
+            .unwrap()
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        draw(&mut cx);
+        let icon = point(px(50.), px(25.));
+        let plain = point(px(150.), px(25.));
+        let away = point(px(400.), px(400.));
+        let hover = |cx: &mut VisualTestContext, at, index| {
+            cx.simulate_mouse_move(away, None, Default::default());
+            wait(cx);
+            cx.simulate_mouse_move(at, None, Default::default());
+            wait(cx);
+            assert_tooltip_painted(cx, index, true);
+        };
+
+        hover(&mut cx, icon, 0);
+        cx.simulate_click(icon, Default::default());
+        draw(&mut cx);
+        assert_tooltip_painted(&mut cx, 0, true);
+        cx.simulate_mouse_move(away, None, Default::default());
+        wait(&mut cx);
+        assert_tooltip_painted(&mut cx, 0, false);
+
+        for (at, button) in [(icon, MouseButton::Right), (away, MouseButton::Left)] {
+            hover(&mut cx, icon, 0);
+            cx.simulate_mouse_down(at, button, Default::default());
+            draw(&mut cx);
+            assert_tooltip_painted(&mut cx, 0, false);
+            cx.simulate_mouse_up(at, button, Default::default());
+        }
+
+        hover(&mut cx, plain, 1);
+        cx.simulate_mouse_down(plain, MouseButton::Left, Default::default());
+        draw(&mut cx);
+        assert_tooltip_painted(&mut cx, 1, false);
     }
 
     /// A pointer move that lands between the release and the next frame is

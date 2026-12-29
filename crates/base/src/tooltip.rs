@@ -3,10 +3,11 @@ use std::{rc::Rc, time::Duration};
 use gpui::{
     AnyElement, AnyView, App, Bounds, Context, DispatchPhase, Display, Div, Edges, Element,
     ElementId, Entity, Global, GlobalElementId, Half as _, InspectorElementId, InteractiveElement,
-    IntoElement, LayoutId, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Position,
-    Render, RenderOnce, Role, ScrollEvent, Size, Stateful, StatefulInteractiveElement, Style,
-    Styled, Task, Window, canvas, deferred, div, native_occlusion_row_gap,
-    nudge_out_of_native_occlusions, point, prelude::FluentBuilder as _, px,
+    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels,
+    Point, Position, Render, RenderOnce, Role, ScrollEvent, Size, Stateful,
+    StatefulInteractiveElement, Style, Styled, Task, Window, canvas, deferred, div,
+    native_occlusion_row_gap, nudge_out_of_native_occlusions, point, prelude::FluentBuilder as _,
+    px,
 };
 
 use crate::{
@@ -247,6 +248,7 @@ pub struct TooltipRequest {
     placement: ManagedTooltipPlacement,
     discrete_show_delay: Option<Duration>,
     show_delay: Option<Duration>,
+    stays_on_press: bool,
 }
 
 impl TooltipRequest {
@@ -260,6 +262,7 @@ impl TooltipRequest {
             placement: ManagedTooltipPlacement::Auto,
             discrete_show_delay: None,
             show_delay: None,
+            stays_on_press: false,
         }
     }
 
@@ -295,6 +298,18 @@ impl TooltipRequest {
     pub fn with_show_delay(mut self, delay: Duration) -> Self {
         self.show_delay = Some(delay);
         self
+    }
+
+    /// Ghostex: a press on the trigger leaves the tooltip showing, for a trigger whose press
+    /// does nothing (an info icon). A right press still hides it. Other tooltips hide on any press.
+    pub fn with_stays_on_press(mut self, stays_on_press: bool) -> Self {
+        self.stays_on_press = stays_on_press;
+        self
+    }
+
+    /// Whether a press on the trigger leaves the tooltip showing.
+    pub fn is_staying_on_press(&self) -> bool {
+        self.stays_on_press
     }
 }
 
@@ -477,6 +492,7 @@ impl TooltipOverlay {
             placement,
             discrete_show_delay: None,
             show_delay: None,
+            stays_on_press: false,
         });
         self.animation_epoch += 1;
         cx.notify();
@@ -642,6 +658,7 @@ impl Render for TooltipOverlay {
         let presented_view = view.clone();
         let trigger_bounds = content.trigger_bounds;
         let placement = content.placement;
+        let stays_on_press = content.stays_on_press;
         let transition = match (self.is_switching, self.previous_bounds) {
             (true, Some(previous)) => TooltipTransition::Switch {
                 epoch: self.animation_epoch,
@@ -663,8 +680,12 @@ impl Render for TooltipOverlay {
             |_, _, _| {},
             move |_, _, window, _| {
                 let on_press = overlay.clone();
-                window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
-                    if phase == DispatchPhase::Capture {
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture
+                        && !(stays_on_press
+                            && event.button != MouseButton::Right
+                            && trigger_bounds.contains(&event.position))
+                    {
                         let _ = on_press.update(cx, |overlay, cx| overlay.hide(cx));
                     }
                 });
