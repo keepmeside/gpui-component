@@ -4856,6 +4856,17 @@ mod tests {
         draw(&mut cx);
         assert!(at_top());
 
+        // So is a field that was scrolled away while its window went to the
+        // background and came back.
+        cx.deactivate_window();
+        draw(&mut cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        draw(&mut cx);
+        draw(&mut cx);
+        assert!(input.read_with(&cx, |state, _| state.revealed_viewport.is_some()));
+        assert!(at_top());
+
         // A temporarily unmounted input does not prepaint while unfocused.
         // Its blur event must still reset the reveal cache before remounting.
         cx.update(|window, cx| {

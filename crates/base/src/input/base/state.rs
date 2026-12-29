@@ -4314,7 +4314,11 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     fn on_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.revealed_viewport = None;
+        // A window that loses the focus blurs its field too, but the field gets the focus back with
+        // the window. Asking for it to be revealed again then would undo the user's scrolling.
+        if !self.focus_handle.is_focused(window) {
+            self.revealed_viewport = None;
+        }
         if M::is_context_menu_open(self, cx) {
             return;
         }
