@@ -1,4 +1,8 @@
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    rc::{Rc, Weak},
+    time::Duration,
+};
 
 use gpui::{
     Action, AnyElement, AnyView, App, AppContext, Bounds, Context, ElementId, FontWeight,
@@ -536,6 +540,10 @@ impl ComponentTooltip {
 
 // ── Managed tooltip trait ───────────────────────────────────────────────────
 
+/// Kept in the element state of a managed tooltip's trigger, so it goes when the trigger does.
+#[derive(Default)]
+struct TriggerLifetime(Rc<()>);
+
 /// Tooltips drawn by the window's managed overlay: a shared show delay,
 /// placements relative to the trigger, discrete tooltips, and dismissal when
 /// the trigger is pressed, scrolled or left.
@@ -639,11 +647,14 @@ pub trait ManagedTooltipExt: StatefulInteractiveElement + crate::ElementExt + Si
         let build_tooltip = Rc::new(build_tooltip);
         let trigger_bounds_cell: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
         let bounds_writer = trigger_bounds_cell.clone();
+        let lifetime_cell: Rc<RefCell<Weak<()>>> = Rc::default();
+        let lifetime_writer = lifetime_cell.clone();
         let request = move |bounds: Bounds<Pixels>| {
             let build = build_tooltip.clone();
             let request = BaseTooltipRequest::new(bounds, move |window, cx| build(window, cx))
                 .managed_placement(placement)
-                .with_stays_on_press(stays_on_press);
+                .with_stays_on_press(stays_on_press)
+                .with_lifetime(lifetime_cell.borrow().clone());
             let request = match show_delay {
                 Some(delay) => request.with_show_delay(delay),
                 None => request,
@@ -655,8 +666,17 @@ pub trait ManagedTooltipExt: StatefulInteractiveElement + crate::ElementExt + Si
         };
         let request = Rc::new(request);
 
-        self.on_prepaint(move |bounds, _, _| {
+        self.on_prepaint(move |bounds, window, _| {
             bounds_writer.set(bounds);
+            // GPUI keeps element state for reused cached views too, and drops it after a frame
+            // that no longer has the trigger.
+            *lifetime_writer.borrow_mut() =
+                window.with_global_id("managed-tooltip-trigger".into(), |id, window| {
+                    window.with_element_state(id, |lifetime: Option<TriggerLifetime>, _| {
+                        let lifetime = lifetime.unwrap_or_default();
+                        (Rc::downgrade(&lifetime.0), lifetime)
+                    })
+                });
         })
         .on_hover({
             let trigger_bounds_cell = trigger_bounds_cell.clone();
@@ -1006,7 +1026,6 @@ mod tests {
     /// used to request the tooltip again. The trigger is gone from the next
     /// frame, nothing ever sent the hover-leave, and the tooltip appeared
     /// after the show delay and stayed.
-    #[ignore = "Ghostex fork: managed tooltips use the fork's Root overlay (placements, press flash, host-driven dismissal), not upstream's WindowState trigger tracking (#3492, #3501, #3528)"]
     #[gpui::test]
     fn clicking_a_trigger_away_does_not_leave_its_tooltip(cx: &mut TestAppContext) {
         let builds = Rc::new(Cell::new(0));
@@ -1168,7 +1187,6 @@ mod tests {
         (cx, buttons, builds)
     }
 
-    #[ignore = "Ghostex fork: managed tooltips use the fork's Root overlay (placements, press flash, host-driven dismissal), not upstream's WindowState trigger tracking (#3492, #3501, #3528)"]
     #[gpui::test]
     fn removing_button_hides_visible_tooltip(cx: &mut TestAppContext) {
         let (mut cx, buttons, _) = open_buttons(cx, [true, false], Duration::ZERO);
@@ -1189,7 +1207,6 @@ mod tests {
         assert_tooltip_painted(&mut cx, 0, false);
     }
 
-    #[ignore = "Ghostex fork: managed tooltips use the fork's Root overlay (placements, press flash, host-driven dismissal), not upstream's WindowState trigger tracking (#3492, #3501, #3528)"]
     #[gpui::test]
     fn removing_button_cancels_pending_tooltip(cx: &mut TestAppContext) {
         let (mut cx, buttons, builds) = open_buttons(cx, [true, false], Duration::from_millis(500));
@@ -1213,6 +1230,37 @@ mod tests {
             0,
             "a removed trigger must never build its tooltip"
         );
+        assert_tooltip_painted(&mut cx, 0, false);
+    }
+
+    #[gpui::test]
+    fn removing_a_flashed_button_does_not_bring_its_tooltip_back(cx: &mut TestAppContext) {
+        let (mut cx, buttons, builds) = open_buttons(cx, [true, false], Duration::ZERO);
+        let at = point(px(50.), px(25.));
+        cx.simulate_mouse_move(at, None, Default::default());
+        wait(&mut cx);
+        cx.simulate_mouse_down(at, MouseButton::Left, Default::default());
+        let flashed = cx.update(|window, cx| {
+            gpui_base::Root::flash_pressed_tooltip(
+                window,
+                cx,
+                Duration::from_millis(500),
+                |_, cx| cx.new(|_| super::Tooltip::new("Copied")).into(),
+            )
+        });
+        assert!(flashed, "the pointer is on the pressed button");
+        draw(&mut cx);
+        assert_tooltip_painted(&mut cx, 0, true);
+        cx.update(|_, cx| {
+            buttons.update(cx, |buttons, cx| {
+                buttons.shown[0] = false;
+                cx.notify();
+            })
+        });
+        wait(&mut cx);
+        let before = builds.get();
+        draw(&mut cx);
+        assert_eq!(builds.get(), before, "the flash ends without a tooltip");
         assert_tooltip_painted(&mut cx, 0, false);
     }
 

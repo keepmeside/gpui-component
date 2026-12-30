@@ -1,4 +1,7 @@
-use std::{rc::Rc, time::Duration};
+use std::{
+    rc::{Rc, Weak},
+    time::Duration,
+};
 
 use gpui::{
     AnyElement, AnyView, App, Bounds, Context, DispatchPhase, Display, Div, Edges, Element,
@@ -249,6 +252,7 @@ pub struct TooltipRequest {
     discrete_show_delay: Option<Duration>,
     show_delay: Option<Duration>,
     stays_on_press: bool,
+    lifetime: Option<Weak<()>>,
 }
 
 impl TooltipRequest {
@@ -263,6 +267,7 @@ impl TooltipRequest {
             discrete_show_delay: None,
             show_delay: None,
             stays_on_press: false,
+            lifetime: None,
         }
     }
 
@@ -305,6 +310,19 @@ impl TooltipRequest {
     pub fn with_stays_on_press(mut self, stays_on_press: bool) -> Self {
         self.stays_on_press = stays_on_press;
         self
+    }
+
+    /// Ties the tooltip to its trigger: once every `Rc` of `lifetime` is gone, a pending tooltip
+    /// never shows and a visible one hides, since a removed trigger reports no hover-leave.
+    pub fn with_lifetime(mut self, lifetime: Weak<()>) -> Self {
+        self.lifetime = Some(lifetime);
+        self
+    }
+
+    fn is_trigger_removed(&self) -> bool {
+        self.lifetime
+            .as_ref()
+            .is_some_and(|lifetime| lifetime.strong_count() == 0)
     }
 
     /// Whether a press on the trigger leaves the tooltip showing.
@@ -443,6 +461,7 @@ impl TooltipOverlay {
                 // its leave, so the pending show must check the pointer itself.
                 // A menu that opened meanwhile (a right press) suppresses it too.
                 if window.tooltips_suppressed()
+                    || content.is_trigger_removed()
                     || !content.trigger_bounds.contains(&window.mouse_position())
                 {
                     this.clear_state();
@@ -479,21 +498,29 @@ impl TooltipOverlay {
         build: Rc<dyn Fn(&mut Window, &mut App) -> AnyView>,
         cx: &mut Context<Self>,
     ) {
+        self.show_request_now(
+            TooltipRequest {
+                build,
+                trigger_bounds,
+                placement,
+                discrete_show_delay: None,
+                show_delay: None,
+                stays_on_press: false,
+                lifetime: None,
+            },
+            cx,
+        );
+    }
+
+    fn show_request_now(&mut self, content: TooltipRequest, cx: &mut Context<Self>) {
         self.next_epoch();
         self.show_task = None;
         self.hide_task = None;
-        self.active_trigger_bounds = Some(trigger_bounds);
+        self.active_trigger_bounds = Some(content.trigger_bounds);
         self.previous_bounds = None;
         self.had_recent_tooltip = false;
         self.is_switching = false;
-        self.content = Some(TooltipRequest {
-            build,
-            trigger_bounds,
-            placement,
-            discrete_show_delay: None,
-            show_delay: None,
-            stays_on_press: false,
-        });
+        self.content = Some(content);
         self.animation_epoch += 1;
         cx.notify();
     }
@@ -602,8 +629,18 @@ impl TooltipOverlay {
                 if this.epoch != epoch {
                     return;
                 }
-                if pressed.trigger_bounds.contains(&window.mouse_position()) {
-                    this.show_now(pressed.trigger_bounds, pressed.placement, pressed.build, cx);
+                if !pressed.is_trigger_removed()
+                    && pressed.trigger_bounds.contains(&window.mouse_position())
+                {
+                    this.show_request_now(
+                        TooltipRequest {
+                            discrete_show_delay: None,
+                            show_delay: None,
+                            stays_on_press: false,
+                            ..pressed
+                        },
+                        cx,
+                    );
                 } else {
                     this.hide(cx);
                 }
@@ -617,6 +654,28 @@ impl TooltipOverlay {
         if self.clear_state() {
             cx.notify();
         }
+    }
+
+    /// Hides the visible tooltip when the frame now being drawn no longer has its trigger.
+    fn hide_if_trigger_removed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .content
+            .as_ref()
+            .is_none_or(|content| content.lifetime.is_none())
+        {
+            return;
+        }
+        // The frame's element state, which keeps the lifetime of every trigger still in the tree
+        // (also one in a reused cached view), is only settled once the frame is drawn.
+        cx.defer_in(window, |this, _, cx| {
+            if this
+                .content
+                .as_ref()
+                .is_some_and(TooltipRequest::is_trigger_removed)
+            {
+                this.hide(cx);
+            }
+        });
     }
 
     fn clear_state(&mut self) -> bool {
@@ -644,7 +703,11 @@ impl Default for TooltipOverlay {
     }
 }
 
-impl RootPlugin for TooltipOverlay {}
+impl RootPlugin for TooltipOverlay {
+    fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_if_trigger_removed(window, cx);
+    }
+}
 
 impl Render for TooltipOverlay {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -671,10 +734,10 @@ impl Render for TooltipOverlay {
         };
         let rendered = (self.renderer)(view, transition, window, cx);
 
-        // A managed tooltip otherwise only hides on its trigger's hover-leave, which
-        // never arrives when the trigger is removed or replaced while hovered (a list
-        // row closed from under the pointer). While one is showing, the overlay itself
-        // dismisses it on any press, on any scroll, and once the pointer is off the trigger.
+        // A managed tooltip otherwise only hides on its trigger's hover-leave, which never arrives
+        // when the trigger is replaced while hovered, or on the trigger's removal
+        // (`hide_if_trigger_removed`). While one is showing, the overlay itself dismisses it on
+        // any press, on any scroll, and once the pointer is off the trigger.
         let overlay = cx.entity().downgrade();
         let dismiss_guard = canvas(
             |_, _, _| {},
